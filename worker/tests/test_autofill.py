@@ -226,8 +226,10 @@ def test_run_autofill_tops_up_to_target(conn, config):
 def test_run_autofill_skips_when_queue_healthy(conn, config):
     ch = make_channel(conn, min_depth=2, target=5)
     p1, p2 = make_post(conn, ch), make_post(conn, ch)
-    queue_future(conn, p1, ch, "2026-08-01T22:00:00+00:00")
-    queue_future(conn, p2, ch, "2026-08-03T22:00:00+00:00")  # ahead == 2 == min_depth
+    # Both inside the lane's horizon (its next 5 slots, through Fri Jul 31): sends further
+    # out than that no longer count as queue — see test_autofill_fills_around_scheduled.py.
+    queue_future(conn, p1, ch, "2026-07-24T22:00:00+00:00")
+    queue_future(conn, p2, ch, "2026-07-27T22:00:00+00:00")  # ahead == 2 == min_depth
     for _ in range(5):
         make_post(conn, ch)
     assert run_autofill(conn, config, NOW) == 0  # healthy, nothing added

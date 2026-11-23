@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import json
 import math
+from collections import Counter
 from dataclasses import dataclass
 from datetime import timedelta
 from itertools import islice
+from zoneinfo import ZoneInfo
 
 from . import db
 from .bpp import bpp_slot_indices
@@ -892,6 +894,87 @@ def _slide_asset_ids(conn, post_id: int, surface: str) -> list:
     ]
 
 
+def _future_sends(conn, member_ids: list[int], now_iso: str, surface: str):
+    """Every future queued INSTANT on this lane's members and surface, oldest first, as
+    (utc datetime, made_by_autofill).
+
+    One entry per instant, not per row — a group writes one row per member and a Story one
+    row per slide at a single timestamp (see _INSTANT, which also makes differently-spelled
+    timestamps for the same moment compare equal). An instant counts as auto-fill's own
+    only if every row at it was made by auto-fill.
+    """
+    if not member_ids:
+        return []
+    mq = ",".join("?" * len(member_ids))
+    sq = ",".join("?" * len(ACTIVE_QUEUE_STATUSES))
+    rows = conn.execute(
+        f"""
+        SELECT MIN(scheduled_at) AS scheduled_at,
+               MIN(COALESCE(created_by, '') = 'autofill') AS by_autofill
+          FROM publications
+         WHERE channel_id IN ({mq})
+           AND surface = ?
+           AND status IN ({sq})
+           AND {_INSTANT} > strftime('%s', ?)
+         GROUP BY {_INSTANT}
+         ORDER BY {_INSTANT}
+        """,
+        (*member_ids, surface, *ACTIVE_QUEUE_STATUSES, now_iso),
+    ).fetchall()
+    return [(parse_iso(r["scheduled_at"]), bool(r["by_autofill"])) for r in rows]
+
+
+def _horizon_end(cadence, tz_name: str, now, depth: int):
+    """The instant of the lane's `depth`-th upcoming slot — how far ahead its queue reaches.
+
+    In interval mode the walk's phase here is `now`'s, not the queue's, so this is the
+    queue's LENGTH in time rather than an exact slot; that is all queue depth needs.
+    """
+    last = now
+    for last, _ in islice(iter_slots(cadence, tz_name, now), max(depth, 0)):
+        pass
+    return last
+
+
+def _open_slots(slots, sends, cadence, tz_name: str):
+    """Yield the slots no existing send already occupies.
+
+    A slot is taken when a send sits at that exact instant. A send at a time that is NOT
+    one of the cadence's slot times (a 15:00 Reel on an 18:00 cadence) takes the first free
+    slot of its day instead, so it REPLACES that day's post rather than going out beside
+    it. With two slots a day, an 18:00 Reel takes the 18:00 slot and 09:00 still posts.
+
+    Interval mode has no fixed slot times, so there every hand-scheduled send simply takes
+    one slot of its day.
+
+    Only HAND-scheduled sends are ever loose. Auto-fill's own sends sit on its own walk; in
+    interval mode they would all read as off-slot (there are no slot times to match) and
+    each would wrongly eat a later slot of its day.
+    """
+    tz = ZoneInfo(tz_name)
+    taken = {instant for instant, _ in sends}
+    slot_times = set() if cadence.mode == "interval" else set(cadence.candidate_local_times())
+    loose: Counter = Counter()
+    loose_instants = set()
+    for instant, by_autofill in sends:
+        local = instant.astimezone(tz)
+        if not by_autofill and (local.hour, local.minute) not in slot_times:
+            loose[local.date()] += 1
+            loose_instants.add(instant)
+    for instant, hhmm in slots:
+        if instant in taken:
+            # A loose send the walk lands on exactly has now taken its slot; it must not
+            # also take a second one.
+            if instant in loose_instants:
+                loose[instant.astimezone(tz).date()] -= 1
+            continue
+        day = instant.astimezone(tz).date()
+        if loose[day] > 0:
+            loose[day] -= 1
+            continue
+        yield instant, hhmm
+
+
 def _fill_unit(conn, lane: AutofillLane, config: Config, now, now_iso: str, logger) -> int:
     """Top up one lane. Returns the number of publications created."""
     if lane.is_group and not lane.members:
@@ -931,12 +1014,13 @@ def _fill_unit(conn, lane: AutofillLane, config: Config, now, now_iso: str, logg
         return 0
 
     member_ids = [m["id"] for m in lane.members]
-    if lane.is_group:
-        ahead = group_scheduled_ahead_count(conn, member_ids, now_iso, lane.surface)
-        last_future = group_latest_future_scheduled(conn, member_ids, now_iso, lane.surface)
-    else:
-        ahead = scheduled_ahead_count(conn, member_ids[0], now_iso, lane.surface)
-        last_future = latest_future_scheduled(conn, member_ids[0], now_iso, lane.surface)
+    tz_name = settings["timezone"]
+    sends = _future_sends(conn, member_ids, now_iso, lane.surface)
+    # Queue depth counts only sends inside the lane's own horizon (its next
+    # target_queue_depth slots). A Reel hand-scheduled ten weeks out is not "queue": counting
+    # it kept a weekly-Reel schedule reading as full, and the daily feed went silent.
+    horizon = _horizon_end(cadence, tz_name, now, settings["target_queue_depth"])
+    ahead = sum(1 for instant, _ in sends if instant <= horizon)
 
     if ahead >= settings["min_queue_depth"]:
         return 0  # queue is healthy
@@ -984,12 +1068,16 @@ def _fill_unit(conn, lane: AutofillLane, config: Config, now, now_iso: str, logg
 
     # `after` first: in interval mode which clock times are reachable depends on the phase,
     # and the phase is `after`.
-    after = parse_iso(last_future) if last_future else now
-    covered = _covered_bands(cadence, settings["timezone"], after, band_of)
+    # Continue after auto-fill's OWN last send in the horizon, not after the latest send of
+    # any kind: that is what kept the interval phase (and the times-mode order) unchanged,
+    # while a hand-scheduled send weeks out no longer drags every new post past it.
+    own = [instant for instant, by_autofill in sends if by_autofill and instant <= horizon]
+    after = max(own) if own else now
+    covered = _covered_bands(cadence, tz_name, after, band_of)
     bands_by_post = {row["post_id"]: post_bands(conn, row["post_id"]) for row, _ in candidates}
 
     placed = _assign(
-        iter_slots(cadence, settings["timezone"], after),
+        _open_slots(iter_slots(cadence, tz_name, after), sends, cadence, tz_name),
         candidates, bands_by_post, band_of, need, covered,
     )
 
